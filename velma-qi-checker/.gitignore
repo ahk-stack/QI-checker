@@ -1,0 +1,18 @@
+# Credentials & tokens — never commit these
+service_account.json
+.dv_token_cache.bin
+
+# Runtime logs
+*.log
+run_scheduler.log
+
+# Runtime data
+history.csv
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Claude Code internal
+.claude/

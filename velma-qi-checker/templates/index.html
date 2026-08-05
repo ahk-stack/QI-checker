@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Velma Q-I Checker</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+         background: #f0f2f5; color: #1a1a2e; min-height: 100vh; }
+
+  /* ── Header ── */
+  header { background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+            color: #fff; padding: 18px 32px; display: flex;
+            align-items: center; justify-content: space-between; }
+  header h1 { font-size: 1.3rem; font-weight: 600; letter-spacing: .5px; }
+  header h1 span { color: #7c6af7; }
+  .run-btn { background: #7c6af7; color: #fff; border: none; border-radius: 8px;
+             padding: 9px 20px; font-size: .9rem; cursor: pointer;
+             display: flex; align-items: center; gap: 8px; transition: background .2s; }
+  .run-btn:hover { background: #6455d6; }
+  .run-btn:disabled { background: #555; cursor: not-allowed; }
+  .run-limit { background: #0d1b2a; color: #ccc; border: 1px solid #333;
+               border-radius: 6px; padding: 7px 10px; width: 80px;
+               font-size: .9rem; text-align: center; }
+
+  /* ── Layout ── */
+  main { max-width: 1400px; margin: 0 auto; padding: 24px; }
+
+  /* ── Stat cards ── */
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px,1fr));
+           gap: 16px; margin-bottom: 24px; }
+  .card { background: #fff; border-radius: 12px; padding: 18px 20px;
+          box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+  .card .label { font-size: .75rem; color: #888; text-transform: uppercase;
+                 letter-spacing: .8px; margin-bottom: 6px; }
+  .card .value { font-size: 2rem; font-weight: 700; }
+  .card.ok     .value { color: #22c55e; }
+  .card.broken .value { color: #ef4444; }
+  .card.wrong  .value { color: #f97316; }
+  .card.dup    .value { color: #eab308; }
+  .card.skip   .value { color: #94a3b8; }
+
+  /* ── Two-column layout ── */
+  .columns { display: grid; grid-template-columns: 1fr 320px; gap: 20px; }
+  @media (max-width: 900px) { .columns { grid-template-columns: 1fr; } }
+
+  /* ── Panel ── */
+  .panel { background: #fff; border-radius: 12px;
+           box-shadow: 0 1px 4px rgba(0,0,0,.08); overflow: hidden; }
+  .panel-header { padding: 14px 20px; border-bottom: 1px solid #f0f2f5;
+                  display: flex; align-items: center; justify-content: space-between; }
+  .panel-header h2 { font-size: .95rem; font-weight: 600; }
+
+  /* ── Filters ── */
+  .filters { padding: 12px 20px; border-bottom: 1px solid #f0f2f5;
+             display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+  .filters input, .filters select { border: 1px solid #dde; border-radius: 7px;
+             padding: 7px 12px; font-size: .85rem; outline: none; }
+  .filters input:focus, .filters select:focus { border-color: #7c6af7; }
+
+  /* ── Table ── */
+  .table-wrap { overflow-x: auto; max-height: 560px; overflow-y: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+  th { position: sticky; top: 0; background: #fafafa; padding: 11px 14px;
+       text-align: left; font-weight: 600; color: #555; border-bottom: 2px solid #eee; }
+  td { padding: 10px 14px; border-bottom: 1px solid #f4f4f8; vertical-align: middle; }
+  tr:hover td { background: #fafbff; }
+  td a { color: #4a6cf7; text-decoration: none; font-size: .8rem; }
+  td a:hover { text-decoration: underline; }
+  .hotel-name { font-weight: 500; }
+  .date-cell { color: #888; white-space: nowrap; }
+  .empty { text-align: center; padding: 40px; color: #aaa; }
+
+  /* ── Status badges ── */
+  .badge { display: inline-block; padding: 3px 10px; border-radius: 20px;
+           font-size: .78rem; font-weight: 600; white-space: nowrap; }
+  .badge-ok      { background: #dcfce7; color: #15803d; }
+  .badge-broken  { background: #fee2e2; color: #b91c1c; }
+  .badge-wrong   { background: #ffedd5; color: #c2410c; }
+  .badge-dup     { background: #fef9c3; color: #92400e; }
+  .badge-skipped { background: #f1f5f9; color: #64748b; }
+
+  /* ── Log sidebar ── */
+  .log-list { list-style: none; }
+  .log-list li { padding: 9px 16px; border-bottom: 1px solid #f4f4f8;
+                 cursor: pointer; font-size: .8rem; color: #555;
+                 transition: background .15s; }
+  .log-list li:hover, .log-list li.active { background: #f0ecff; color: #7c6af7; }
+
+  .log-viewer { padding: 12px 16px; max-height: 400px; overflow-y: auto; }
+  .log-viewer pre { font-size: .75rem; line-height: 1.6; white-space: pre-wrap;
+                    word-break: break-all; color: #334155; }
+  .log-viewer .log-info  { color: #1d4ed8; }
+  .log-viewer .log-warn  { color: #b45309; }
+  .log-viewer .log-error { color: #b91c1c; }
+  .log-empty { text-align: center; padding: 30px; color: #bbb; font-size: .85rem; }
+
+  /* ── Live output ── */
+  #live-output { display: none; margin-top: 16px; }
+  #live-output .panel-header { background: #1a1a2e; color: #fff; }
+  #live-output pre { background: #0d1117; color: #c9d1d9; padding: 14px;
+                     font-size: .78rem; line-height: 1.7; max-height: 300px;
+                     overflow-y: auto; border-radius: 0 0 12px 12px; }
+  .spinner { width: 14px; height: 14px; border: 2px solid #fff3;
+             border-top-color: #fff; border-radius: 50%;
+             animation: spin .6s linear infinite; display: inline-block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .refresh-hint { font-size: .75rem; color: #aaa; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>🤖 Velma <span>Q-I</span> Checker</h1>
+  <div style="display:flex;gap:10px;align-items:center;">
+    <input class="run-limit" type="number" id="run-limit" placeholder="all" min="1" title="Limit (leave empty for all)">
+    <button class="run-btn" id="run-btn" onclick="triggerRun()">
+      <span id="run-icon">▶</span> Run now
+    </button>
+  </div>
+</header>
+
+<main>
+
+  <!-- Stats -->
+  <div class="stats" id="stats-row">
+    <div class="card"><div class="label">Total processed</div><div class="value" id="s-total">—</div></div>
+    <div class="card ok">    <div class="label">OK</div>              <div class="value" id="s-ok">—</div></div>
+    <div class="card broken"><div class="label">KO broken</div>       <div class="value" id="s-broken">—</div></div>
+    <div class="card wrong"> <div class="label">KO wrong</div>        <div class="value" id="s-wrong">—</div></div>
+    <div class="card dup">   <div class="label">KO duplicate</div>    <div class="value" id="s-dup">—</div></div>
+    <div class="card skip">  <div class="label">Skipped</div>         <div class="value" id="s-skip">—</div></div>
+  </div>
+
+  <div class="columns">
+
+    <!-- Main table -->
+    <div>
+      <div class="panel">
+        <div class="panel-header">
+          <h2>Execution History</h2>
+          <span class="refresh-hint" id="last-refresh"></span>
+        </div>
+        <div class="filters">
+          <input type="text"   id="f-hotel"  placeholder="🔍 Hotel name…" oninput="applyFilters()">
+          <select id="f-status" onchange="applyFilters()">
+            <option value="">All statuses</option>
+            <option value="OK">✅ OK</option>
+            <option value="KO broken license ID">🔴 KO broken license ID</option>
+            <option value="KO wrong license ID">🟠 KO wrong license ID</option>
+            <option value="KO duplicate script">🟡 KO duplicate script</option>
+            <option value="skipped">⏭️ Skipped</option>
+          </select>
+          <input type="date" id="f-date" onchange="applyFilters()">
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Date &amp; Time</th>
+                <th>Hotel</th>
+                <th>Website</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="history-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Live run output -->
+      <div id="live-output">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>🟢 Run in progress…</h2>
+            <span class="spinner"></span>
+          </div>
+          <pre id="live-pre"></pre>
+        </div>
+      </div>
+    </div>
+
+    <!-- Log sidebar -->
+    <div>
+      <div class="panel">
+        <div class="panel-header"><h2>Log Files</h2></div>
+        <ul class="log-list" id="log-list"></ul>
+        <div class="log-viewer" id="log-viewer">
+          <div class="log-empty">Select a log file to view</div>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</main>
+
+<script>
+let allRows = [];
+let pollTimer = null;
+
+// ── Load history ──────────────────────────────────────────────────────────
+async function loadHistory() {
+  const res  = await fetch('/api/history');
+  allRows    = await res.json();
+  applyFilters();
+  document.getElementById('last-refresh').textContent =
+    'Updated ' + new Date().toLocaleTimeString();
+}
+
+async function loadStats() {
+  const res  = await fetch('/api/stats');
+  const data = await res.json();
+  const bs   = data.by_status || {};
+  document.getElementById('s-total').textContent  = data.total;
+  document.getElementById('s-ok').textContent     = bs['OK'] || 0;
+  document.getElementById('s-broken').textContent = bs['KO broken license ID'] || 0;
+  document.getElementById('s-wrong').textContent  = bs['KO wrong license ID']  || 0;
+  document.getElementById('s-dup').textContent    = bs['KO duplicate script']  || 0;
+  document.getElementById('s-skip').textContent   = bs['skipped'] || 0;
+}
+
+// ── Filters ───────────────────────────────────────────────────────────────
+function applyFilters() {
+  const hotel  = document.getElementById('f-hotel').value.toLowerCase();
+  const status = document.getElementById('f-status').value;
+  const date   = document.getElementById('f-date').value;
+
+  const filtered = allRows.filter(r =>
+    (!hotel  || r.hotel.toLowerCase().includes(hotel)) &&
+    (!status || r.status === status) &&
+    (!date   || (r.datetime || r.date || '').startsWith(date))
+  );
+  renderTable(filtered);
+}
+
+function renderTable(rows) {
+  const tbody = document.getElementById('history-body');
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="empty">No records found</td></tr>';
+    return;
+  }
+  tbody.innerHTML = rows.map(r => `
+    <tr>
+      <td class="date-cell">${r.datetime || r.date || ''}</td>
+      <td class="hotel-name">${esc(r.hotel || '(unnamed)')}</td>
+      <td>${r.url ? `<a href="${esc(r.url)}" target="_blank">↗ ${shortUrl(r.url)}</a>` : '—'}</td>
+      <td>${badge(r.status)}</td>
+    </tr>`).join('');
+}
+
+function badge(s) {
+  const map = {
+    'OK':                   ['badge-ok',      '✅ OK'],
+    'KO broken license ID': ['badge-broken',  '🔴 KO broken'],
+    'KO wrong license ID':  ['badge-wrong',   '🟠 KO wrong'],
+    'KO duplicate script':  ['badge-dup',     '🟡 KO duplicate'],
+    'skipped':              ['badge-skipped', '⏭️ Skipped'],
+  };
+  const [cls, label] = map[s] || ['badge-skipped', s];
+  return `<span class="badge ${cls}">${label}</span>`;
+}
+
+function shortUrl(u) {
+  try { return new URL(u).hostname; } catch { return u; }
+}
+function esc(s) {
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+// ── Log files ─────────────────────────────────────────────────────────────
+async function loadLogList() {
+  const res   = await fetch('/api/logs');
+  const files = await res.json();
+  const ul    = document.getElementById('log-list');
+  if (!files.length) { ul.innerHTML = '<li style="color:#aaa">No log files yet</li>'; return; }
+  ul.innerHTML = files.map(f =>
+    `<li onclick="loadLog('${f}', this)">${f}</li>`
+  ).join('');
+}
+
+async function loadLog(filename, el) {
+  document.querySelectorAll('.log-list li').forEach(li => li.classList.remove('active'));
+  el.classList.add('active');
+
+  const res  = await fetch('/api/logs/' + filename);
+  const data = await res.json();
+  const content = data.content || '';
+
+  const colored = content.split('\n').map(line => {
+    if (line.includes('ERROR'))   return `<span class="log-error">${esc(line)}</span>`;
+    if (line.includes('WARNING')) return `<span class="log-warn">${esc(line)}</span>`;
+    if (line.includes('INFO'))    return `<span class="log-info">${esc(line)}</span>`;
+    return esc(line);
+  }).join('\n');
+
+  document.getElementById('log-viewer').innerHTML =
+    `<pre>${colored}</pre>`;
+}
+
+// ── Run now ───────────────────────────────────────────────────────────────
+async function triggerRun() {
+  const btn   = document.getElementById('run-btn');
+  const limit = document.getElementById('run-limit').value;
+  btn.disabled = true;
+  document.getElementById('run-icon').innerHTML = '<span class="spinner"></span>';
+
+  await fetch('/api/run', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(limit ? {limit: parseInt(limit)} : {})
+  });
+
+  document.getElementById('live-output').style.display = 'block';
+  document.getElementById('live-pre').textContent = '';
+  pollRunStatus();
+}
+
+function pollRunStatus() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(async () => {
+    const res  = await fetch('/api/run-status');
+    const data = await res.json();
+    const pre  = document.getElementById('live-pre');
+    pre.textContent = (data.output || []).join('\n');
+    pre.scrollTop   = pre.scrollHeight;
+
+    if (!data.running) {
+      clearInterval(pollTimer);
+      document.getElementById('run-btn').disabled = false;
+      document.getElementById('run-icon').textContent = '▶';
+      document.getElementById('live-output').querySelector('h2').textContent = '✅ Run complete';
+      loadHistory();
+      loadStats();
+      loadLogList();
+    }
+  }, 1000);
+}
+
+// ── Init ──────────────────────────────────────────────────────────────────
+(async () => {
+  await Promise.all([loadHistory(), loadStats(), loadLogList()]);
+  // Auto-refresh every 60s
+  setInterval(() => { loadHistory(); loadStats(); }, 60_000);
+})();
+</script>
+</body>
+</html>

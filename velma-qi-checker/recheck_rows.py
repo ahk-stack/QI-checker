@@ -13,6 +13,7 @@ from datetime import datetime
 from velma_checker import (
     connect_sheet, write_results, check_hotel, run_all,
     COL_HOTEL, COL_M_STATUS, COL_U_URL, STATUS_NO_WIDGET,
+    _patch_google_clock, append_history,
 )
 
 DEFAULT_ROWS = [77, 145, 155, 164, 174]
@@ -61,6 +62,7 @@ def main():
     row_nums = [int(x) for x in sys.argv[1:]] if len(sys.argv) > 1 else DEFAULT_ROWS
     print(f"Force-rechecking rows: {row_nums}")
 
+    _patch_google_clock()
     ws = connect_sheet(str(creds_path))
     targets = read_forced_targets(ws, row_nums)
     if not targets:
@@ -75,6 +77,7 @@ def main():
         print(f"  Row {r['row']:>3}  {r['hotel']:<40}  -> {marker}")
 
     write_results(ws, results)
+    append_history(script_dir, results)
     print("Done.")
 
 

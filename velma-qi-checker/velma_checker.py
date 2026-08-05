@@ -3,26 +3,27 @@ Velma Q-I Migration Checker
 ----------------------------
 For each row where M = "Launched" and S is empty:
   1. Load the hotel website
-  2. Auto-accept any cookie consent banner (GDPR / OneTrust / Cookiebot / custom…)
-  3. Wait for the QuickText widget to inject itself
-  4. Detect: new widget (cdn-next.quicktext.im) vs old widget (cdn.quicktext.im)
-  5. Write result to column S
+  2. Auto-accept cookie consent banner
+  3. Wait for QuickText widget network signals
+  4. Detect new widget (cdn-next.quicktext.im) vs old (cdn.quicktext.im DOM tag)
+  5. Verify license via cdn.quinta.im/config/ response code
+  6. Write result to column S
 
-Classification (VISUAL-FIRST):
-  OK                   – new widget visible and working
-  KO broken license ID – new script loads but widget never renders / chat fails
-  KO wrong license ID  – only old widget (cdn.quicktext.im without -next) detected
-  KO duplicate script  – both old AND new scripts active simultaneously
-  S left empty         – page timed out (network issue, retried next run)
-
-Ground truth: cdn-next.quicktext.im = new widget   (NOT cdn.quinta.im/config which
-              both old and new call)
+Classification:
+  OK                   – new widget confirmed + config API healthy
+  KO broken license ID – new script present but config API returned 4xx
+  KO wrong license ID  – only old widget script tag detected
+  KO duplicate script  – both old and new detected (note for cleanup)
+  S left empty         – page load timeout (retried next run)
 """
 
 import asyncio
 import sys
 import logging
 import re
+import email.utils
+import datetime as _dt
+import urllib.request
 from pathlib import Path
 from collections import Counter
 from datetime import datetime
@@ -30,34 +31,51 @@ from datetime import datetime
 import gspread
 from google.oauth2.service_account import Credentials
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
+from playwright_stealth import Stealth
+
+
+def _patch_google_clock():
+    """Correct JWT clock skew without admin rights by comparing to Google server time."""
+    try:
+        import google.auth._helpers as _gh
+        with urllib.request.urlopen("https://google.com", timeout=5) as resp:
+            date_str = resp.headers.get("Date", "")
+        server_ts = email.utils.parsedate_to_datetime(date_str).timestamp()
+        local_ts  = _dt.datetime.now(_dt.timezone.utc).timestamp()
+        offset    = round(server_ts - local_ts)
+        if abs(offset) > 3:
+            _orig = _gh.utcnow
+            _gh.utcnow = lambda: _orig() + _dt.timedelta(seconds=offset)
+            print(f"[clock] Skew {offset:+d}s — JWT time patched")
+    except Exception:
+        pass
+
 
 # ---------------------------------------------------------------------------
 # CONFIG
 # ---------------------------------------------------------------------------
-SHEET_ID     = "10_FbX7TKrX7ZhG03kY5uxsvHnpYZERjSdryYZg-aOPU"
+SHEET_ID     = "1pIM7gmceRA1s-kJcBSuGuo99Jx-78EpF5diFgPyHYKo"
 SHEET_GID    = 1032348773
 
 COL_HOTEL    = 1
-COL_M_STATUS = 13   # M
-COL_S_STATUS = 19   # S  ← we write here
-COL_U_URL    = 21   # U
+COL_M_STATUS = 14   # N  (Status Q-I/New widget) — col E "Launch" inserted 28 Jul 2026
+COL_P_BATCH  = 17   # Q  (Batch number)
+COL_S_STATUS = 20   # T  (CS Status) ← we write here
+COL_U_URL    = 22   # V  (URL)
 
-TEST_NAME    = "AHK agtn Q-I tester"
-TEST_EMAIL   = "ahkagent@quinta.im"
-TEST_MESSAGE = "I want to book a room from the 23rd to the 25th of september for 2 adults"
-
-CONCURRENCY    = 2
-PAGE_TIMEOUT   = 60_000   # ms – page load
+CONCURRENCY    = 4        # parallel browsers
+PAGE_TIMEOUT   = 60_000   # ms – page load hard limit
 COOKIE_WAIT    = 2_500    # ms – wait for cookie banner to appear
-POST_COOKIE    = 6_000    # ms – wait after accepting cookies (widget reinits)
-WIDGET_TIMEOUT = 20_000   # ms – wait for #qt-app-container
-CHAT_WAIT      = 10_000   # ms – wait for bot reply
+POST_COOKIE    = 1_500    # ms – settle time after cookie click
+WIDGET_TIMEOUT = 45       # seconds – max wait for widget script detection
+CONFIG_EXTRA   = 3_000    # ms – extra buffer if script detected but no config yet
 
-STATUS_OK           = "OK"
-STATUS_KO_BROKEN    = "KO broken license ID"
-STATUS_KO_WRONG     = "KO wrong license ID"
-STATUS_KO_DUPLICATE = "KO duplicate script"
-STATUS_NO_WIDGET    = "__no_widget__"   # internal – never written to sheet
+STATUS_OK             = "OK"
+STATUS_KO_BROKEN      = "KO broken license ID"
+STATUS_KO_WRONG       = "KO wrong license ID"
+STATUS_KO_DUPLICATE   = "KO duplicate script"
+STATUS_CHECK_MANUALLY = "check manually"
+STATUS_NO_WIDGET      = "__no_widget__"   # internal – never written to sheet
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -74,7 +92,7 @@ def connect_sheet(creds_path: str):
     return gc.open_by_key(SHEET_ID).get_worksheet_by_id(SHEET_GID)
 
 
-def read_targets(ws) -> list:
+def read_targets(ws, batch: str = None) -> list:
     rows = ws.get_all_values()
     out  = []
     for i, row in enumerate(rows[1:], start=2):
@@ -83,298 +101,133 @@ def read_targets(ws) -> list:
         if (row[COL_M_STATUS-1].strip() == "Launched"
                 and row[COL_S_STATUS-1].strip() == ""
                 and row[COL_U_URL-1].strip()):
-            out.append({"row": i,
+            if batch is not None:
+                cell_batch = row[COL_P_BATCH-1].strip() if len(row) >= COL_P_BATCH else ""
+                if cell_batch != str(batch):
+                    continue
+            out.append({"row":   i,
                         "hotel": row[COL_HOTEL-1].strip(),
                         "url":   row[COL_U_URL-1].strip()})
     return out
 
 
 def write_results(ws, results: list) -> None:
+    col_letter = chr(ord('A') + COL_S_STATUS - 1)  # e.g. COL_S_STATUS=20 → 'T'
     updates = [
-        {"range": "S{}".format(r["row"]), "values": [[r["status"]]]}
+        {"range": "{}{}".format(col_letter, r["row"]), "values": [[r["status"]]]}
         for r in results if r["status"] != STATUS_NO_WIDGET
     ]
     if updates:
         ws.batch_update(updates, value_input_option="USER_ENTERED")
-        log.info("Wrote %d result(s) to column S", len(updates))
+        log.info("Wrote %d result(s) to column %s", len(updates), col_letter)
     skipped = len(results) - len(updates)
     if skipped:
         log.info("Left %d row(s) untouched (page timeout – will retry)", skipped)
 
 
 # ---------------------------------------------------------------------------
-# COOKIE CONSENT ACCEPTANCE  (comprehensive – covers 20+ frameworks)
+# COOKIE CONSENT  (20+ frameworks, multilingual)
 # ---------------------------------------------------------------------------
 
-# Known selector-based accept buttons (ordered: most common first)
 _COOKIE_SELECTORS = [
-    # OneTrust (most common on hotel sites)
-    "#onetrust-accept-btn-handler",
-    "button.onetrust-accept-btn-handler",
+    "#onetrust-accept-btn-handler", "button.onetrust-accept-btn-handler",
     "#accept-recommended-btn-handler",
-    # Cookiebot
     "#CybotCookiebotDialogBodyButtonAccept",
     "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",
     "a#CybotCookiebotDialogBodyButtonAccept",
-    # CookieYes / GDPR cookie consent
-    ".cky-btn-accept",
-    "#cky-btn-accept",
-    "button.cky-btn-accept",
-    # Didomi
-    "#didomi-notice-agree-button",
-    "button#didomi-notice-agree-button",
-    ".didomi-continue-without-agreeing",    # secondary
-    # Axeptio
-    "#axeptio_btn_acceptAll",
-    ".axeptio_btn_acceptAll",
-    # Borlabs
-    "#BorlabsCookieBtn",
-    ".borlabs-cookie-btn-accept-all",
-    # Cookie Information
-    "#coiAcceptBtn",
-    ".coi-banner__accept",
-    # Usercentrics
+    ".cky-btn-accept", "#cky-btn-accept",
+    "#didomi-notice-agree-button", "button#didomi-notice-agree-button",
+    "#axeptio_btn_acceptAll", ".axeptio_btn_acceptAll",
+    "#BorlabsCookieBtn", ".borlabs-cookie-btn-accept-all",
+    "#coiAcceptBtn", ".coi-banner__accept",
     "[data-testid='uc-accept-all-button']",
-    "button[data-testid='uc-accept-all-button']",
-    # TrustArc / TRUSTe
-    ".trustarc-agree-btn",
-    "#truste-consent-button",
-    "a.call",                               # TrustArc legacy
-    # Osano
-    ".osano-cm-accept-all",
-    "button.osano-cm-button--type_accept",
-    # Quantcast
+    ".trustarc-agree-btn", "#truste-consent-button", "a.call",
+    ".osano-cm-accept-all", "button.osano-cm-button--type_accept",
     ".qc-cmp2-summary-buttons button:first-child",
-    # Iubenda
-    ".iubenda-cs-accept-btn",
-    "#iubFooterBtn",
-    "a.iubenda-cs-btn-accept",
-    # Cookie Script
-    "#cookiescript_accept",
-    ".cookiescript_accept",
-    # Klaro
+    ".iubenda-cs-accept-btn", "#iubFooterBtn", "a.iubenda-cs-btn-accept",
+    "#cookiescript_accept", ".cookiescript_accept",
     ".cm-btn-accept-all",
-    "button.cm-btn-accept-all",
-    # Complianz (WordPress)
-    ".cc-compliance .cc-btn.cc-allow",
-    ".cmplz-btn.cmplz-accept",
-    "#cmplz-accept",
-    # GDPR Cookie Compliance (Moove)
+    ".cc-compliance .cc-btn.cc-allow", ".cmplz-btn.cmplz-accept", "#cmplz-accept",
     "#moove_gdpr_popup_cookie_info_bar .moove-gdpr-info-bar-btn",
-    # Cookie Notice (WordPress)
     "#cookie-notice .cn-set-cookie",
-    # Real Cookie Banner
     ".rbb-consent-accept-all",
-    # Mirai booking engine cookies
-    "#miAcceptCookies",
-    ".mi-accept-cookies",
-    # Elementor Cookie Banner
+    "#miAcceptCookies", ".mi-accept-cookies",
     ".e-cookie-bar__accept",
-    # Generic high-confidence patterns
-    "[id='accept-cookies']",
-    "[id='acceptCookies']",
-    "[id='cookie-accept']",
-    "[id='cookies-accept']",
-    "[id='accept_cookies']",
-    "[class='cookie-accept']",
-    "button[aria-label*='accept' i]",
-    "button[aria-label*='agree' i]",
+    "[id='accept-cookies']", "[id='acceptCookies']", "[id='cookie-accept']",
+    "[id='cookies-accept']", "[id='accept_cookies']",
+    "button[aria-label*='accept' i]", "button[aria-label*='agree' i]",
 ]
 
-# Multilingual accept-all button text patterns
 _ACCEPT_TEXTS = [
-    # English
     "Accept all cookies", "Accept all", "Accept All", "Accept & Close",
     "Allow all cookies", "Allow all", "Allow All", "I agree", "I Accept",
     "Agree to all", "OK, I agree", "Got it", "OK",
-    # French
-    "Tout accepter", "Accepter tout", "Accepter tous",
-    "Accepter et fermer", "J'accepte", "D'accord",
-    # Spanish
-    "Aceptar todo", "Aceptar todas", "Aceptar todas las cookies",
-    "Acepto", "De acuerdo",
-    # Portuguese
+    "Tout accepter", "Accepter tout", "Accepter tous", "J'accepte", "D'accord",
+    "Aceptar todo", "Aceptar todas", "Aceptar todas las cookies", "Acepto",
     "Aceitar tudo", "Aceitar todos", "Aceitar",
-    # German
     "Alle akzeptieren", "Alle Cookies akzeptieren", "Zustimmen",
-    # Dutch
     "Alles accepteren", "Alle cookies accepteren",
-    # Italian
     "Accetta tutto", "Accetta tutti",
 ]
 
 
 async def accept_cookies(page) -> bool:
-    """
-    Detect and click the cookie consent accept button.
-    Tries selector-based, text-based, and JS fallback strategies.
-    Returns True if a banner was found and clicked.
-    """
-    # -- Strategy 1: known CSS selectors --
     for sel in _COOKIE_SELECTORS:
         try:
             btn = await page.query_selector(sel)
             if btn and await btn.is_visible():
                 await btn.click(timeout=3000)
-                log.debug("Cookie accepted via selector: %s", sel)
                 return True
         except Exception:
             continue
 
-    # -- Strategy 2: role="button" with accept/agree text (Playwright locator) --
     for text in _ACCEPT_TEXTS:
         try:
             loc = page.get_by_role("button", name=re.compile(re.escape(text), re.I))
             if await loc.count() > 0 and await loc.first.is_visible():
                 await loc.first.click(timeout=3000)
-                log.debug("Cookie accepted via button text: %s", text)
                 return True
         except Exception:
             continue
 
-    # -- Strategy 3: JS deep scan – button inside a cookie/consent container --
     try:
-        accepted = await page.evaluate("""
-            () => {
-                const CONTAINER_KEYWORDS = [
-                    'cookie','consent','gdpr','privacy','banner','notice',
-                    'cookiebanner','cookiebar','cookiepopup'
-                ];
-                const BTN_KEYWORDS = [
-                    'accept','agree','allow','ok','got it','akzeptier',
-                    'accepter','aceptar','aceitar','accetta','accepteren'
-                ];
-
-                function isVisible(el) {
-                    if (!el || !el.getBoundingClientRect) return false;
-                    const r = el.getBoundingClientRect();
-                    if (r.width === 0 || r.height === 0) return false;
-                    const st = window.getComputedStyle(el);
-                    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
-                }
-
-                function inCookieContainer(el) {
-                    let node = el;
-                    for (let i = 0; i < 10; i++) {
-                        if (!node) return false;
-                        const sig = ((node.id||'') + ' ' + (node.className||'') +
-                                     ' ' + (node.getAttribute('aria-label')||'')).toLowerCase();
-                        if (CONTAINER_KEYWORDS.some(k => sig.includes(k))) return true;
-                        node = node.parentElement;
-                    }
-                    return false;
-                }
-
-                const candidates = document.querySelectorAll(
-                    'button, [role="button"], a.btn, a.button, input[type="submit"], input[type="button"]'
-                );
-                for (const btn of candidates) {
-                    if (!isVisible(btn)) continue;
-                    const txt = (btn.textContent || btn.value || btn.getAttribute('aria-label') || '').trim().toLowerCase();
-                    if (txt.length > 50) continue;   // skip long text
-                    if (!BTN_KEYWORDS.some(k => txt.includes(k))) continue;
-                    if (!inCookieContainer(btn)) continue;
-                    btn.click();
-                    return true;
+        accepted = await page.evaluate("""() => {
+            const CK = ['cookie','consent','gdpr','privacy','banner','notice',
+                        'cookiebanner','cookiebar','cookiepopup'];
+            const BK = ['accept','agree','allow','ok','got it','akzeptier',
+                        'accepter','aceptar','aceitar','accetta','accepteren'];
+            function vis(el) {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                if (!r.width || !r.height) return false;
+                const s = window.getComputedStyle(el);
+                return s.display!=='none' && s.visibility!=='hidden' && s.opacity!=='0';
+            }
+            function inCK(el) {
+                let n = el;
+                for (let i=0; i<10; i++) {
+                    if (!n) return false;
+                    const sig = ((n.id||'')+' '+(n.className||'')).toLowerCase();
+                    if (CK.some(k=>sig.includes(k))) return true;
+                    n = n.parentElement;
                 }
                 return false;
             }
-        """)
+            for (const btn of document.querySelectorAll(
+                    'button,[role="button"],a.btn,a.button,input[type="submit"]')) {
+                if (!vis(btn)) continue;
+                const txt = (btn.textContent||btn.value||'').trim().toLowerCase();
+                if (txt.length>50 || !BK.some(k=>txt.includes(k)) || !inCK(btn)) continue;
+                btn.click(); return true;
+            }
+            return false;
+        }""")
         if accepted:
-            log.debug("Cookie accepted via JS deep scan")
             return True
     except Exception:
         pass
 
     return False
-
-
-# ---------------------------------------------------------------------------
-# WIDGET INTERACTION
-# ---------------------------------------------------------------------------
-
-async def click_widget_trigger(page) -> bool:
-    """Click the floating avatar in #qt-button-frame. Returns True if clicked."""
-    try:
-        btn_frame = page.frame_locator("#qt-button-frame")
-        trigger   = btn_frame.locator("button, [role='button'], img, svg").first
-        await trigger.wait_for(state="visible", timeout=5000)
-        await trigger.click()
-        return True
-    except Exception:
-        pass
-    # Fallback: click the ASIDE itself
-    try:
-        aside = await page.query_selector("#qt-app-container")
-        if aside:
-            await aside.click()
-            return True
-    except Exception:
-        pass
-    return False
-
-
-async def get_iframe_text(page, frame_id: str) -> str:
-    try:
-        return await page.frame_locator("#" + frame_id).locator("body").inner_text(timeout=3000)
-    except Exception:
-        return ""
-
-
-async def test_chat_in_iframe(page, hotel: str) -> str:
-    """Fill lead form and send test message. Returns STATUS_OK or STATUS_KO_BROKEN."""
-    try:
-        wf = page.frame_locator("#qt-widget-frame")
-
-        name_in = wf.locator("input[placeholder*='Full name' i], input[placeholder*='name' i]").first
-        await name_in.wait_for(state="visible", timeout=12000)
-        await name_in.fill(TEST_NAME)
-
-        email_in = wf.locator("input[type='email'], input[placeholder*='email' i]").first
-        await email_in.fill(TEST_EMAIL)
-
-        start = wf.locator(
-            "button:has-text('Start conversation'), button:has-text('Iniciar'), "
-            "button:has-text('Commencer'), button:has-text('Start')"
-        ).first
-        await start.wait_for(state="visible", timeout=5000)
-        await start.click()
-        await page.wait_for_timeout(2000)
-
-        msg = wf.locator(
-            "textarea[placeholder*='message' i], input[placeholder*='message' i], "
-            "textarea[placeholder*='Write' i], [contenteditable='true']"
-        ).first
-        await msg.wait_for(state="visible", timeout=8000)
-        await msg.fill(TEST_MESSAGE)
-        await msg.press("Enter")
-        await page.wait_for_timeout(CHAT_WAIT)
-
-        # Read bot reply
-        for sel in [".hi-message--bot", ".qt-message--bot",
-                    "[class*='bot-message' i]", "[class*='incoming' i]"]:
-            try:
-                msgs = wf.locator(sel)
-                n = await msgs.count()
-                if n > 0:
-                    txt = await msgs.nth(n - 1).inner_text(timeout=3000)
-                    log.info("[%s] Bot: %s", hotel, txt[:100])
-                    errs = ["something went wrong", "une erreur", "ha ocurrido",
-                            "cannot connect", "service unavailable"]
-                    if any(e in txt.lower() for e in errs):
-                        return STATUS_KO_BROKEN
-                    break
-            except Exception:
-                continue
-
-        return STATUS_OK
-
-    except PlaywrightTimeout:
-        log.info("[%s] Chat test timeout -> OK (widget confirmed visible)", hotel)
-        return STATUS_OK
-    except Exception as exc:
-        log.info("[%s] Chat test skipped (%s) -> OK", hotel, exc)
-        return STATUS_OK
 
 
 # ---------------------------------------------------------------------------
@@ -389,7 +242,15 @@ async def check_hotel(target: dict, sem: asyncio.Semaphore, pw) -> dict:
     async with sem:
         browser = await pw.chromium.launch(
             headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage"]
+            channel="chrome",   # real Chrome — required for snippets.quicktext.im to load
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-background-timer-throttling",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--disable-blink-features=AutomationControlled",
+            ]
         )
         ctx = await browser.new_context(
             user_agent=(
@@ -398,33 +259,79 @@ async def check_hotel(target: dict, sem: asyncio.Semaphore, pw) -> dict:
                 "Chrome/124.0.0.0 Safari/537.36"
             ),
             viewport={"width": 1440, "height": 900},
+            locale="en-US",
+            timezone_id="Europe/Paris",
+            extra_http_headers={
+                "Accept-Language": "en-US,en;q=0.9",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            },
         )
         page = await ctx.new_page()
+        # Hide webdriver flag — some widget scripts check navigator.webdriver
+        await ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+        await Stealth().apply_stealth_async(page)
 
-        # ── Network interception ───────────────────────────────────────────
-        # Ground truth: cdn-next.quicktext.im = new widget
-        #               cdn.quicktext.im (no -next) = old widget
-        # NOTE: cdn.quinta.im/config/ is called by BOTH old and new – not used
-        #       for new/old classification.
-        net_new_qt  = []   # cdn-next.quicktext.im  → new widget
-        net_old_qt  = []   # cdn.quicktext.im (old) → old widget
-        net_qi_err  = []   # cdn.quinta.im/config/  4xx responses
+        # ── MutationObserver injected before page load ─────────────────────
+        # Watches for <script src="..."> insertions at any point (static HTML,
+        # GTM, lazy-loaders). More reliable than a one-shot DOM scan at the end.
+        await page.add_init_script("""
+            window.__velma_new = false;
+            window.__velma_old = false;
+            new MutationObserver(function(mutations) {
+                mutations.forEach(function(m) {
+                    m.addedNodes.forEach(function(n) {
+                        if (n.tagName === 'SCRIPT' && n.src) {
+                            var s = n.src.toLowerCase();
+                            if (s.indexOf('cdn-next.quicktext.im') !== -1)
+                                window.__velma_new = true;
+                            else if (s.indexOf('cdn.quicktext.im') !== -1)
+                                window.__velma_old = true;
+                        }
+                    });
+                });
+            }).observe(document.documentElement, {childList: true, subtree: true});
+        """)
+
+        # ── Network signals ────────────────────────────────────────────────
+        net_new_qt  = []   # cdn-next.quicktext.im  → new widget (network)
+        net_snippets = []  # snippets.quicktext.im  → new Q-I chat active
+        net_old_qt  = []   # cdn.quicktext.im (no -next) → old widget (network)
+        net_qi_ok   = []   # cdn.quinta.im/config/  2xx → license valid
+        net_qi_err  = []   # cdn.quinta.im/config/  4xx → broken license
+        console_new = []   # console.log "Quinta" → new Q-I widget (even via old CDN URL)
 
         def on_request(req):
-            u = req.url.lower()
-            if "cdn-next.quicktext.im" in u:
+            url_l = req.url.lower()
+            if "cdn-next.quicktext.im" in url_l:
                 net_new_qt.append(req.url)
-            elif "cdn.quicktext.im" in u and "cdn-next" not in u:
+            elif "snippets.quicktext.im" in url_l:
+                net_snippets.append(req.url)
+            elif "cdn.quicktext.im" in url_l:
                 net_old_qt.append(req.url)
 
         def on_response(resp):
-            u = resp.url.lower()
-            if "cdn.quinta.im/config/" in u and resp.status >= 400:
-                net_qi_err.append("{} {}".format(resp.status, resp.url))
+            if "cdn.quinta.im/config/" in resp.url.lower():
+                if resp.status < 400:
+                    net_qi_ok.append(resp.url)
+                else:
+                    net_qi_err.append(resp.url)
+
+        def on_console(msg):
+            # New Q-I widget always logs "Quinta" to console on load
+            if "quinta" in msg.text.lower():
+                console_new.append(msg.text)
 
         page.on("request",  on_request)
         page.on("response", on_response)
+        page.on("console",  on_console)
         # ──────────────────────────────────────────────────────────────────
+
+        # ── Normalise URL ─────────────────────────────────────────────────
+        if url and not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        if not url or "/" not in url:
+            log.error("[%s] Invalid URL in sheet: %r — skipping", hotel, url)
+            return {"row": row, "hotel": hotel, "url": url, "status": STATUS_NO_WIDGET}
 
         status = STATUS_NO_WIDGET
         try:
@@ -432,110 +339,110 @@ async def check_hotel(target: dict, sem: asyncio.Semaphore, pw) -> dict:
 
             # ── Step 1: Accept cookies ────────────────────────────────────
             await page.wait_for_timeout(COOKIE_WAIT)
-            cookie_accepted = await accept_cookies(page)
-            if cookie_accepted:
+            if await accept_cookies(page):
                 log.info("[%s] Cookie banner accepted", hotel)
-                await page.wait_for_timeout(POST_COOKIE)   # let widget reinit
-            else:
-                await page.wait_for_timeout(1000)
-
-            # Scroll to trigger lazy-loaded widgets
-            await page.evaluate("window.scrollTo(0, 400)")
-            await page.wait_for_timeout(2000)
-
-            # ── Step 2: Wait for #qt-app-container ───────────────────────
-            container_found = False
+            await page.wait_for_timeout(POST_COOKIE)
+            # Simulate human interaction — scroll + mouse move to trigger lazy widgets
             try:
-                await page.wait_for_selector("#qt-app-container", timeout=WIDGET_TIMEOUT)
-                container_found = True
-            except PlaywrightTimeout:
+                await page.evaluate("window.scrollTo(0, 300)")
+                await page.wait_for_timeout(400)
+                await page.mouse.move(300, 400)
+                await page.evaluate("window.scrollTo(0, 600)")
+                await page.wait_for_timeout(400)
+                await page.mouse.move(600, 500)
+                await page.evaluate("window.scrollTo(0, 900)")
+                await page.wait_for_timeout(400)
+                await page.mouse.move(400, 600)
+                await page.evaluate("window.scrollTo(0, 200)")
+                await page.wait_for_timeout(400)
+                await page.mouse.move(200, 300)
+            except Exception:
                 pass
 
-            # ── Step 3: Classify based on network truth ───────────────────
-            # Also read DOM script tags as a secondary signal
-            scripts = await page.evaluate(
-                "() => Array.from(document.querySelectorAll('script[src]')).map(s=>s.src)"
-            )
-            dom_new = any("cdn-next.quicktext.im" in s.lower() for s in scripts)
-            dom_old = any("cdn.quicktext.im" in s.lower() and "cdn-next" not in s.lower()
-                          for s in scripts)
+            # ── Step 2: Smart wait ────────────────────────────────────────
+            # Poll every 500ms for any new-widget signal.
+            # Exit as soon as one fires — never on config alone.
+            for _ in range(WIDGET_TIMEOUT * 2):
+                if net_new_qt:    # network: cdn-next.quicktext.im
+                    break
+                if net_snippets:  # network: snippets.quicktext.im → Q-I chat active
+                    break
+                if console_new:   # console: widget logged "Quinta"
+                    break
+                try:
+                    if await page.evaluate("() => window.__velma_new || false"):
+                        break  # MutationObserver confirmed new script tag
+                except Exception:
+                    pass
+                await asyncio.sleep(0.5)
 
-            # New widget: either network or DOM confirms it
-            has_new = bool(net_new_qt or dom_new)
-            # Old widget: DOM script tags only — network requests are unreliable because
-            # the new widget also loads sub-resources from cdn.quicktext.im
-            has_old = dom_old
+            # Give config a moment to respond after new script detected
+            if (net_new_qt or True) and not (net_qi_ok or net_qi_err):
+                # always give a small buffer — config may arrive slightly after script
+                await page.wait_for_timeout(CONFIG_EXTRA)
 
-            log.info("[%s] new_script=%s  old_script=%s  container=%s",
-                     hotel, has_new, has_old, container_found)
+            # ── Step 3: Collect all signals ───────────────────────────────
+            # DOM scan as final fallback (catches static <script> tags)
+            try:
+                scripts = await page.evaluate(
+                    "() => Array.from(document.querySelectorAll('script[src]')).map(s=>s.src)"
+                )
+                dom_new = any("cdn-next.quicktext.im" in s.lower() for s in scripts)
+                dom_old = any("cdn.quicktext.im" in s.lower() and "cdn-next" not in s.lower()
+                              for s in scripts)
+            except Exception:
+                dom_new = dom_old = False
 
+            # MutationObserver signals (dynamic scripts via GTM etc.)
+            try:
+                mo_new = await page.evaluate("() => window.__velma_new || false")
+                mo_old = await page.evaluate("() => window.__velma_old || false")
+            except Exception:
+                mo_new = mo_old = False
+
+            # Combine all five sources
+            has_new = bool(net_new_qt or dom_new or mo_new or console_new or net_snippets)
+            # net_old_qt only counts when no new-widget signal is present — new widget
+            # also loads sub-resources from cdn.quicktext.im
+            has_old = bool(dom_old or mo_old or (net_old_qt and not has_new))
+
+            log.info("[%s] new=%s(net=%s snip=%s dom=%s mo=%s console=%s) old=%s(net=%s dom=%s mo=%s) qi_ok=%s qi_err=%s",
+                     hotel, has_new, bool(net_new_qt), bool(net_snippets), dom_new, mo_new, bool(console_new),
+                     has_old, bool(net_old_qt), dom_old, mo_old,
+                     bool(net_qi_ok), bool(net_qi_err))
+
+            # ── Step 4: Classify ──────────────────────────────────────────
             if not has_new and not has_old:
-                # No QuickText at all
-                log.warning("[%s] No QuickText script detected -> KO broken license ID", hotel)
+                log.warning("[%s] No QuickText detected -> KO broken license ID", hotel)
                 status = STATUS_KO_BROKEN
 
             elif has_old and not has_new:
-                # Only old widget deployed – migration not done
-                log.warning("[%s] Old widget only -> KO wrong license ID", hotel)
-                status = STATUS_KO_WRONG
+                # Ambiguous case: CDN loaded via network but no script tag in DOM/MO.
+                # Could be new Q-I widget on a heavily bot-resistant page (headless blocked).
+                # Old widget loaded by GTM WOULD appear in MutationObserver — if it doesn't,
+                # the signal source is unknown and needs a human eye.
+                if net_old_qt and not dom_old and not mo_old:
+                    log.warning("[%s] cdn.quicktext.im network-only (no DOM/MO trace) -> check manually", hotel)
+                    status = STATUS_CHECK_MANUALLY
+                else:
+                    log.warning("[%s] Old widget only -> KO wrong license ID", hotel)
+                    status = STATUS_KO_WRONG
 
             elif has_new and has_old:
-                # Both scripts present → now check what DISPLAYS
-                # If container found and new widget renders, display wins → OK
-                # (per user rule: new widget visible = OK even with duplicate scripts)
-                if not container_found:
-                    log.warning("[%s] Duplicate scripts but container missing -> KO duplicate script", hotel)
-                    status = STATUS_KO_DUPLICATE
-                else:
-                    log.info("[%s] Both scripts present but new widget container found -> testing display", hotel)
-                    # Fall through to widget interaction below
-                    has_new = True   # treat as new for the rest of the flow
+                # Both scripts active — duplicate situation, needs cleanup
+                log.warning("[%s] Duplicate scripts (old + new) -> KO duplicate script", hotel)
+                status = STATUS_KO_DUPLICATE
 
-            if has_new and status == STATUS_NO_WIDGET:
-                # ── Step 4: Interact with the new widget ──────────────────
-                if not container_found:
-                    # Script loaded via network but container never injected
-                    log.warning("[%s] New script in network but container not found -> KO broken", hotel)
+            else:  # has_new only
+                if net_qi_err and not net_qi_ok:
+                    log.warning("[%s] Config API 4xx -> KO broken license ID", hotel)
                     status = STATUS_KO_BROKEN
                 else:
-                    await page.wait_for_timeout(2000)
-                    clicked = await click_widget_trigger(page)
-
-                    if not clicked:
-                        # Headless browser can't click the avatar – this is a browser
-                        # limitation, NOT a real widget problem. New script confirmed.
-                        log.info("[%s] Trigger not clickable (headless limit) -> OK", hotel)
-                        status = STATUS_OK
-                    else:
-                        await page.wait_for_timeout(4000)   # let modal fully render
-
-                        # ── Step 5: Verify new vs old modal ──────────────
-                        widget_text = await get_iframe_text(page, "qt-widget-frame")
-
-                        # "Powered By Quinta" (capital B) = new dark modal
-                        # "by Quinta" lowercase only      = old light modal
-                        if ("Powered By Quinta" in widget_text
-                                or "Powered by Quinta" in widget_text):
-                            log.info("[%s] New modal confirmed", hotel)
-                            if net_qi_err:
-                                log.warning("[%s] Q-I config API error -> KO broken", hotel)
-                                status = STATUS_KO_BROKEN
-                            else:
-                                status = await test_chat_in_iframe(page, hotel)
-
-                        elif widget_text and "by Quinta" in widget_text:
-                            # Old modal text detected despite new script
-                            log.warning("[%s] Old modal text in frame -> KO wrong license ID", hotel)
-                            status = STATUS_KO_WRONG
-
-                        else:
-                            # Frame text unclear – new script is confirmed present,
-                            # so default to OK (headless rendering limitation)
-                            log.info("[%s] Frame text unclear, new script confirmed -> OK", hotel)
-                            status = STATUS_OK
+                    log.info("[%s] New widget OK", hotel)
+                    status = STATUS_OK
 
         except PlaywrightTimeout:
-            log.warning("[%s] Page load timeout -> S left empty (retry next run)", hotel)
+            log.warning("[%s] Page load timeout -> skipped (retry next run)", hotel)
             status = STATUS_NO_WIDGET
         except Exception as exc:
             log.error("[%s] Error: %s", hotel, exc)
@@ -544,7 +451,7 @@ async def check_hotel(target: dict, sem: asyncio.Semaphore, pw) -> dict:
             await browser.close()
 
         log.info("[%s] -> %s", hotel, status)
-        return {"row": row, "hotel": hotel, "status": status}
+        return {"row": row, "hotel": hotel, "url": url, "status": status}
 
 
 # ---------------------------------------------------------------------------
@@ -558,6 +465,26 @@ async def run_all(targets: list) -> list:
 
 
 # ---------------------------------------------------------------------------
+# HISTORY  (shared by main run and recheck)
+# ---------------------------------------------------------------------------
+
+def append_history(script_dir: Path, results: list) -> None:
+    """Append one row per hotel to history.csv with full date+time."""
+    history_path = script_dir / "history.csv"
+    write_header  = not history_path.exists()
+    run_ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+    with open(history_path, "a", encoding="utf-8-sig") as f:
+        if write_header:
+            f.write("datetime,hotel,url,status\n")
+        for r in results:
+            status = r["status"] if r["status"] != STATUS_NO_WIDGET else "skipped"
+            url    = r.get("url", "").replace(",", "%2C")
+            hotel  = r.get("hotel", "").replace(",", " ")
+            f.write(f'{run_ts},{hotel},{url},{status}\n')
+    log.info("History appended (%d row(s))", len(results))
+
+
+# ---------------------------------------------------------------------------
 # ENTRY POINT
 # ---------------------------------------------------------------------------
 
@@ -566,6 +493,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=None,
                         help="Process only the first N pending rows")
+    parser.add_argument("--batch", type=str, default=None,
+                        help="Only process rows where column P (Batch) equals this value")
     args_cli = parser.parse_args()
 
     script_dir = Path(__file__).parent
@@ -586,8 +515,9 @@ def main():
         sys.exit(1)
 
     log.info("Velma Q-I Checker starting")
-    ws = connect_sheet(str(creds_path))
-    targets = read_targets(ws)
+    _patch_google_clock()
+    ws      = connect_sheet(str(creds_path))
+    targets = read_targets(ws, batch=args_cli.batch)
     if args_cli.limit:
         targets = targets[:args_cli.limit]
     log.info("Found %d row(s) to check", len(targets))
@@ -603,6 +533,30 @@ def main():
     log.info("Summary:")
     for s, n in sorted(counts.items()):
         log.info("  %s: %d", s if s != STATUS_NO_WIDGET else "Skipped (timeout)", n)
+
+    # ── Append to history.csv ────────────────────────────────────────────
+    append_history(script_dir, results)
+
+    # ── Fetch Q-BI dashboard status from Dataverse ───────────────────────────
+    qi_dashboard = None
+    try:
+        from dataverse_client import get_connectivity_data, lookup_qi
+        dv_data = get_connectivity_data()
+        qi_dashboard = {
+            r["hotel"]: lookup_qi(r["hotel"], r.get("url", ""), dv_data)
+            for r in results
+        }
+        matched = sum(1 for v in qi_dashboard.values() if v is not None)
+        log.info("Q-BI: matched %d/%d hotels from Dataverse", matched, len(results))
+    except Exception as exc:
+        log.warning("Q-BI Dataverse fetch failed (alert will send without it): %s", exc)
+
+    try:
+        from teams_alert import send_teams_alert
+        send_teams_alert(results, qi_dashboard=qi_dashboard)
+    except Exception as exc:
+        log.warning("Teams alert failed: %s", exc)
+
     log.info("Done.")
 
 
